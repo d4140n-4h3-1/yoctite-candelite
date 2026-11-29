@@ -4,16 +4,18 @@ enable wgpu_binding_array;
 // are a pixel or two - the hardware rasterizes in blocks of 2x2 pixels, and sets each triangle up
 // at a fixed cost - drawn by a compute pass into a visibility buffer instead.
 //
-// A workgroup a cluster the culling listed for it (yoctite_cull.wgsl), a thread a triangle; the
-// workgroups go through the list, each taking every so many, so a fixed dispatch covers a list of
-// any length. Each
-// triangle is placed and projected, turned away from the eye left out as the hardware leaves it
-// out, and each pixel whose middle it covers - and whose texel of the material's diffuse texture
-// is solid, as the alpha test of the G-Buffer pass has it - keeps whichever of the triangles over
-// it is nearest: 64 bits a pixel, the nearness in the high 32 (one less the depth, as a float's
-// bits, which order as the floats do), and which triangle in the low 32 - its cluster's place in
-// the lists, times 128, plus the triangle. `atomicMax` keeps the nearest. A pass after
-// (yoctite_resolve.wgsl) shades each pixel from its triangle into the G-Buffer.
+// A workgroup a cluster the culling listed for it (yoctite_cull.wgsl); the workgroups go through
+// the list, each taking every so many, so a fixed dispatch covers a list of any length. The
+// cluster's vertices are placed, bent and projected first, a thread a vertex, into memory the
+// workgroup shares - a vertex is a corner of several triangles, and bending it is most of the
+// work - then a thread a triangle reads its corners from there. A triangle turned away from the
+// eye is left out as the hardware leaves it out, and each pixel whose middle it covers - and
+// whose texel of the material's diffuse texture is solid, as the alpha test of the G-Buffer pass
+// has it - keeps whichever of the triangles over it is nearest: 64 bits a pixel, the nearness in
+// the high 32 (one less the depth, as a float's bits, which order as the floats do), and which
+// triangle in the low 32 - its cluster's place in the lists, times 128, plus the triangle.
+// `atomicMax` keeps the nearest. A pass after (yoctite_resolve.wgsl) shades each pixel from its
+// triangle into the G-Buffer.
 //
 // A copy of a mesh that bends is bent as the G-Buffer pass bends it (see yoctite_gbuffer.wgsl):
 // its vertices moved by its weights, read with the offsets from the vertex buffer, as words.
@@ -88,6 +90,12 @@ const MAX_PIXELS: u32 = 4096u;
 @group(1) @binding(0) var diffuse: binding_array<texture_2d<f32>>;
 @group(1) @binding(1) var textureSampler: sampler;
 
+// The cluster's vertices as the workgroup drew them up: where they fall in clip space, and their
+// texture coordinates.
+const MAX_VERTICES: u32 = 256u;
+var<workgroup> clipped: array<vec4f, MAX_VERTICES>;
+var<workgroup> mapped: array<vec2f, MAX_VERTICES>;
+
 fn place(instance: Instance, p: vec3f) -> vec3f {
     let q = vec4f(p, 1.0);
     return vec3f(dot(instance.transform[0], q), dot(instance.transform[1], q), dot(instance.transform[2], q));
@@ -97,7 +105,7 @@ fn word(at: u32) -> f32 {
     return bitcast<f32>(vertices[at]);
 }
 
-// A vertex of the pool: where `instance` has it, bent, and its texture coordinates.
+// A vertex of the pool: where `instance` has it, bent.
 fn position_of(instance: Instance, v: u32) -> vec3f {
     let at = v * VERTEX_FLOATS;
     var position = vec3f(word(at), word(at + 1u), word(at + 2u));
@@ -130,15 +138,25 @@ fn rasterize(
 ) {
     let listed = min(counts[raster.counted], raster.capacity);
     for (var index = group.x; index < listed; index += groups.x) {
-        draw_triangle(raster.listStart + index, local);
+        let entry = raster.listStart + index;
+        let item = lists[entry];
+        let instance = instances[item.x];
+        let cluster = clusters[item.y];
+        for (var k = local; k < min(cluster.vertexCount, MAX_VERTICES); k += 128u) {
+            let v = clusterVertices[cluster.firstVertex + k];
+            clipped[k] = raster.viewProjection * vec4f(place(instance, position_of(instance, v)), 1.0);
+            mapped[k] = uv_of(v);
+        }
+        workgroupBarrier();
+        draw_triangle(entry, local, instance, cluster);
+        // Every triangle drawn before the next cluster's vertices take their place.
+        workgroupBarrier();
     }
 }
 
-// Triangle `local` of the cluster at `entry` of the lists, into the visibility buffer.
-fn draw_triangle(entry: u32, local: u32) {
-    let item = lists[entry];
-    let instance = instances[item.x];
-    let cluster = clusters[item.y];
+// Triangle `local` of `cluster`, at `entry` of the lists, into the visibility buffer, its
+// corners from those the workgroup drew up.
+fn draw_triangle(entry: u32, local: u32, instance: Instance, cluster: Cluster) {
     if (local >= cluster.triangleCount) {
         return;
     }
@@ -149,8 +167,8 @@ fn draw_triangle(entry: u32, local: u32) {
     var ndc: array<vec2f, 3>;
     let size = vec2f(raster.screenSize);
     for (var k = 0u; k < 3u; k++) {
-        let v = clusterVertices[cluster.firstVertex + ((packed >> (8u * k)) & 0xFFu)];
-        let clip = raster.viewProjection * vec4f(place(instance, position_of(instance, v)), 1.0);
+        let corner = (packed >> (8u * k)) & 0xFFu;
+        let clip = clipped[corner];
         // Crossing the near plane, which only the hardware path clips: left out.
         if (clip.w <= 0.0) {
             return;
@@ -161,7 +179,7 @@ fn draw_triangle(entry: u32, local: u32) {
         // Depth as the renderer stores it: OpenGL's from -1 to 1 brought to 0 to 1.
         screen[k] = vec3f((n.x * 0.5 + 0.5) * size.x, y * size.y, n.z * 0.5 + 0.5);
         inverseW[k] = 1.0 / clip.w;
-        uv[k] = uv_of(v);
+        uv[k] = mapped[corner];
     }
     // Facing away - clockwise as the camera sees it - left out, as the G-Buffer pass culls it.
     let facing = (ndc[1].x - ndc[0].x) * (ndc[2].y - ndc[0].y) - (ndc[2].x - ndc[0].x) * (ndc[1].y - ndc[0].y);
