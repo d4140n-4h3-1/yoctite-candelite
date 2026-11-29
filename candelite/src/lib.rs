@@ -659,6 +659,9 @@ pub struct TraceScene {
     cutouts: Option<[wgpu::Buffer; 3]>,
     /// How big an instance must be to be traced against: see [`Self::set_least`].
     least: f32,
+    /// How many times it has been built: what was traced against it is out of date when this
+    /// changes.
+    builds: u64,
 }
 
 impl Default for TraceScene {
@@ -677,6 +680,7 @@ impl TraceScene {
             built: Vec::new(),
             cutouts: None,
             least: TRACE_LEAST,
+            builds: 0,
         }
     }
 
@@ -896,7 +900,13 @@ impl TraceScene {
         }
         encoder.build_acceleration_structures(std::iter::empty(), [&*tlas]);
         self.built = placed;
+        self.builds += 1;
         true
+    }
+
+    /// How many times it has been built since it was made.
+    pub fn builds(&self) -> u64 {
+        self.builds
     }
 
     /// The scene as last built.
@@ -3649,6 +3659,646 @@ pub enum ViewShows {
     Covered,
 }
 
+/// How far apart [`BakedLight`]'s probes are, in meters, every way, as a forest needs them.
+pub const BAKED_SPACING: f32 = 3.0;
+/// How far a baked probe's rays reach, in meters: past it, the sky.
+pub const BAKED_REACH: f32 = 64.0;
+/// How many of the sun's directions a [`BakedLight`] keeps the bounced sunlight of, at most.
+pub const BAKED_MOST_BOUNCES: usize = 16;
+/// How far off a pixel's surface, along its normal, the probes round it are looked up from, in
+/// meters: so that a probe just behind the surface counts for less than one in front of it.
+const BAKED_NORMAL_OFFSET: f32 = 0.5;
+
+const BAKED_COMMON: &str = r#"
+struct SunMap {
+    origin: vec4f,
+    u: vec4f,
+    v: vec4f,
+    d: vec4f,
+    scale: vec4f,
+};
+
+struct BakedGrid {
+    // Where the first probe is, and how far apart they are.
+    min: vec4f,
+    // How many probes along x, y and z, and all told.
+    dims: vec4u,
+};
+
+// A probe's light of one kind as L1 spherical harmonics, red, green and blue.
+struct BakedSh {
+    r: vec4f,
+    g: vec4f,
+    b: vec4f,
+};
+"#;
+
+const BAKED_BAKE: &str = r#"
+struct Bake {
+    grid: BakedGrid,
+    first: u32,
+    count: u32,
+    sets: u32,
+    pad: u32,
+    // The sun's baked map each kind after the first bounces the sun's light from, four a word.
+    layers: array<vec4u, 4>,
+};
+@group(1) @binding(0) var<uniform> bake: Bake;
+@group(1) @binding(1) var<storage, read_write> bakedSh: array<u32>;
+@group(1) @binding(2) var<storage, read_write> bakedValid: array<u32>;
+@group(2) @binding(0) var sunMapTexels: texture_2d_array<u32>;
+@group(2) @binding(1) var<storage, read> sunMaps: array<SunMap>;
+
+var<workgroup> parts: array<vec4f, 192>;
+var<workgroup> sums: array<f32, 12>;
+var<workgroup> backfaces: atomic<u32>;
+var<workgroup> skyward: atomic<u32>;
+
+// Whether the sun of baked map `layer` reaches `p`: nothing nearer it in the map's texel there.
+fn baked_sun_sees(layer: u32, p: vec3f) -> bool {
+    let map = sunMaps[layer];
+    let rel = p - map.origin.xyz;
+    let at = vec2f((dot(rel, map.u.xyz) - map.u.w) / map.scale.x, (dot(rel, map.v.xyz) - map.v.w) / map.scale.y);
+    let texel = vec2i(floor(at + 0.5));
+    if (any(texel < vec2i(0)) || any(texel >= vec2i(map.scale.zw))) {
+        return true;
+    }
+    let word = textureLoad(sunMapTexels, vec2i(texel.x / 2, texel.y), layer, 0).x;
+    let fraction = (word >> (16u * u32(texel.x & 1))) & 0xFFFFu;
+    if (fraction == 0xFFFFu) {
+        return true;
+    }
+    let depth = f32(fraction) / 65535.0 * map.origin.w;
+    return depth >= dot(rel, map.d.xyz) - (max(map.scale.x, map.scale.y) * 2.0 + 0.1);
+}
+
+// A probe a workgroup, a texel of its octahedral map a lane: the light its ray brings back, of
+// each kind - the sky's (seen, or bounced once off what it hits), and for each of the sun's
+// directions kept, the sun's bounced off what it hits where the sun reaches it - summed over the
+// lanes as L1 spherical harmonics. A probe whose rays mostly hit the backs of things is inside
+// something, and is not used. What a ray hits is taken to see as much of the sky as the probe.
+@compute @workgroup_size(8, 8)
+fn bake_probes(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_id) local: vec3u, @builtin(local_invocation_index) lane: u32) {
+    let job = group.y * 65535u + group.x;
+    if (job >= bake.count) {
+        return;
+    }
+    if (lane == 0u) {
+        atomicStore(&backfaces, 0u);
+        atomicStore(&skyward, 0u);
+    }
+    workgroupBarrier();
+    let dims = bake.grid.dims;
+    let index = bake.first + job;
+    let cell = vec3u(index % dims.x, (index / dims.x) % dims.y, index / (dims.x * dims.y));
+    let position = bake.grid.min.xyz + vec3f(cell) * bake.grid.min.w;
+    let direction = cache_direction((vec2f(local.xy) + 0.5) / 8.0);
+    let hit = candelite_trace(position, direction, BAKED_REACH);
+    if (hit.hit && dot(hit.normal, direction) > 0.0) {
+        atomicAdd(&backfaces, 1u);
+    }
+    if (!hit.hit) {
+        atomicAdd(&skyward, 1u);
+    }
+    // How much of the sky the probe sees: what its rays hit near by is taken to see as much -
+    // deep in a crown, little; in a glade, much - lit by that share of it.
+    let open = f32(workgroupUniformLoad(&skyward)) / 64.0;
+    let front = hit.hit && hit.seen && dot(hit.normal, direction) < 0.0;
+    let albedo = candelite_albedo(hit.diffuse);
+    // Each lane's share of the sphere, by the basis.
+    let basis = vec4f(0.282095, 0.488603 * direction.y, 0.488603 * direction.z, 0.488603 * direction.x) * (12.5663706 / 64.0);
+    for (var kind = 0u; kind < bake.sets; kind++) {
+        var radiance = vec3f(0.0);
+        if (kind == 0u) {
+            if (!hit.hit) {
+                radiance = vec3f(1.0);
+            } else if (front) {
+                radiance = albedo * open;
+            }
+        } else if (front) {
+            let layer = bake.layers[(kind - 1u) / 4u][(kind - 1u) % 4u];
+            let toward = -sunMaps[layer].d.xyz;
+            let facing = dot(hit.normal, toward);
+            if (facing > 0.0 && baked_sun_sees(layer, hit.position + hit.normal * 0.1)) {
+                radiance = albedo * facing;
+            }
+        }
+        parts[lane * 3u] = basis * radiance.r;
+        parts[lane * 3u + 1u] = basis * radiance.g;
+        parts[lane * 3u + 2u] = basis * radiance.b;
+        workgroupBarrier();
+        if (lane < 12u) {
+            var sum = 0.0;
+            for (var l = 0u; l < 64u; l++) {
+                sum += parts[l * 3u + lane / 4u][lane % 4u];
+            }
+            sums[lane] = sum;
+        }
+        workgroupBarrier();
+        if (lane < 6u) {
+            bakedSh[(kind * dims.w + index) * 6u + lane] = pack2x16float(vec2f(sums[lane * 2u], sums[lane * 2u + 1u]));
+        }
+        workgroupBarrier();
+    }
+    if (lane == 0u) {
+        bakedValid[index] = select(1u, 2u, atomicLoad(&backfaces) > 16u);
+    }
+}
+"#;
+
+const BAKED_GATHER: &str = r#"
+struct Gather {
+    inverseViewProjection: mat4x4f,
+    grid: BakedGrid,
+    // The sky's radiance, and how strong the light given the renderer is.
+    sky: vec4f,
+    // The sun's light, and how much of the second of its two sets.
+    sun: vec4f,
+    // The two sets of the sun's bounced light, and the screen's size.
+    sets: vec4u,
+};
+@group(0) @binding(0) var<uniform> gather: Gather;
+@group(0) @binding(1) var sceneDepth: texture_depth_2d;
+@group(0) @binding(2) var sceneNormal: texture_2d<f32>;
+@group(0) @binding(3) var sceneMaterial: texture_2d<f32>;
+@group(0) @binding(4) var<storage, read> bakedSh: array<u32>;
+@group(0) @binding(5) var<storage, read> bakedValid: array<u32>;
+
+struct Out {
+    @location(0) diffuse: vec4f,
+    @location(1) specular: vec4f,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+    let x = f32(i32(index) / 2) * 4.0 - 1.0;
+    let y = f32(i32(index) & 1) * 4.0 - 1.0;
+    return vec4f(x, y, 0.0, 1.0);
+}
+
+fn baked_load(kind: u32, index: u32) -> BakedSh {
+    let at = (kind * gather.grid.dims.w + index) * 6u;
+    return BakedSh(
+        vec4f(unpack2x16float(bakedSh[at]), unpack2x16float(bakedSh[at + 1u])),
+        vec4f(unpack2x16float(bakedSh[at + 2u]), unpack2x16float(bakedSh[at + 3u])),
+        vec4f(unpack2x16float(bakedSh[at + 4u]), unpack2x16float(bakedSh[at + 5u])),
+    );
+}
+
+// The light reaching a surface facing `n`, over pi: what the renderer lights with as it would
+// with the ambient colour.
+fn baked_irradiance(sh: BakedSh, n: vec3f) -> vec3f {
+    let band1 = vec3f(n.y, n.z, n.x) * (0.488603 * 2.0943951);
+    let constant = 0.282095 * 3.14159265;
+    let e = vec3f(
+        sh.r.x * constant + dot(sh.r.yzw, band1),
+        sh.g.x * constant + dot(sh.g.yzw, band1),
+        sh.b.x * constant + dot(sh.b.yzw, band1),
+    );
+    return max(e, vec3f(0.0)) / 3.14159265;
+}
+
+// Each pixel lit from the eight probes round a point a little off its surface: by how near
+// each is, left out if it is inside something, and counting for less behind the surface than
+// before it. Leaves add their share of the light from behind.
+@fragment
+fn fs_main(@builtin(position) at: vec4f) -> Out {
+    let pixel = vec2u(at.xy);
+    let strength = gather.sky.w;
+    let sky = gather.sky.rgb;
+    let depth = textureLoad(sceneDepth, pixel, 0);
+    if (depth >= 1.0) {
+        return Out(vec4f(sky * strength, 1.0), vec4f(sky * strength, 1.0));
+    }
+    let uv = (vec2f(pixel) + 0.5) / vec2f(gather.sets.zw);
+    let clip = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, depth * 2.0 - 1.0, 1.0);
+    let h = gather.inverseViewProjection * clip;
+    let p = h.xyz / h.w;
+    let n = normalize(textureLoad(sceneNormal, pixel, 0).xyz * 2.0 - 1.0);
+    let spacing = gather.grid.min.w;
+    let g = (p + n * BAKED_NORMAL_OFFSET - gather.grid.min.xyz) / spacing;
+    let base = vec3i(floor(g));
+    let f = g - vec3f(base);
+    let dims = vec3i(gather.grid.dims.xyz);
+    var skySh = BakedSh(vec4f(0.0), vec4f(0.0), vec4f(0.0));
+    var aSh = skySh;
+    var bSh = skySh;
+    var weight = 0.0;
+    for (var k = 0; k < 8; k++) {
+        let offset = vec3i(k & 1, (k >> 1) & 1, k >> 2);
+        let cell = base + offset;
+        if (any(cell < vec3i(0)) || any(cell >= dims)) {
+            continue;
+        }
+        let index = u32(cell.x) + gather.grid.dims.x * (u32(cell.y) + gather.grid.dims.y * u32(cell.z));
+        if (bakedValid[index] != 1u) {
+            continue;
+        }
+        let trilinear = select(1.0 - f.x, f.x, offset.x == 1) * select(1.0 - f.y, f.y, offset.y == 1) * select(1.0 - f.z, f.z, offset.z == 1);
+        let toward = normalize(gather.grid.min.xyz + vec3f(cell) * spacing - p);
+        let side = (dot(toward, n) + 1.0) * 0.5;
+        let w = trilinear * (side * side + 0.05);
+        let s = baked_load(0u, index);
+        let a = baked_load(gather.sets.x, index);
+        let b = baked_load(gather.sets.y, index);
+        skySh = BakedSh(skySh.r + s.r * w, skySh.g + s.g * w, skySh.b + s.b * w);
+        aSh = BakedSh(aSh.r + a.r * w, aSh.g + a.g * w, aSh.b + a.b * w);
+        bSh = BakedSh(bSh.r + b.r * w, bSh.g + b.g * w, bSh.b + b.b * w);
+        weight += w;
+    }
+    if (weight < 1.0e-4) {
+        return Out(vec4f(sky * strength, 1.0), vec4f(sky * strength, 1.0));
+    }
+    let inverse = 1.0 / weight;
+    skySh = BakedSh(skySh.r * inverse, skySh.g * inverse, skySh.b * inverse);
+    aSh = BakedSh(aSh.r * inverse, aSh.g * inverse, aSh.b * inverse);
+    bSh = BakedSh(bSh.r * inverse, bSh.g * inverse, bSh.b * inverse);
+    let sun = gather.sun.rgb;
+    let mixed = gather.sun.w;
+    var light = baked_irradiance(skySh, n) * sky + mix(baked_irradiance(aSh, n), baked_irradiance(bSh, n), mixed) * sun;
+    let through = 1.0 - textureLoad(sceneMaterial, pixel, 0).a;
+    if (through > 0.0) {
+        light += through * (baked_irradiance(skySh, -n) * sky + mix(baked_irradiance(aSh, -n), baked_irradiance(bSh, -n), mixed) * sun);
+    }
+    return Out(vec4f(light * strength, 1.0), vec4f(light * strength, 1.0));
+}
+"#;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct GpuBakedGrid {
+    min: [f32; 4],
+    dims: [u32; 4],
+}
+
+/// Candelite's light baked, for a scene that stands still under a sun that crosses the sky the
+/// same way day after day: a grid of probes over a box of the world, some meters apart (a forest:
+/// [`BAKED_SPACING`]), each
+/// keeping - as L1 spherical harmonics - the light reaching it of two kinds, which the frame
+/// scales by its light of the moment: the sky's (the sky seen, and its light bounced once off
+/// what is seen), and for some of the sun's directions, the sun's bounced off what is seen where
+/// the sun reaches it, told by the sun's baked shadow maps (`fyrox_graphics_wgpu`'s `SunBake`).
+/// Each pixel is then lit from the probes round it, the sun's light blended from the two kept
+/// directions nearest it ([`Self::gather`]): one pass, in place of the cards' lighting, the
+/// radiance cache, the screen probes and the reflections.
+///
+/// It is baked over frames, a share at a time ([`Self::bake`]); [`Self::is_ready`] once it has
+/// been baked whole for its directions. [`Self::restart`] bakes it again, used as it was
+/// meanwhile.
+pub struct BakedLight {
+    grid: GpuBakedGrid,
+    bounce_dirs: Vec<[f32; 3]>,
+    bounce_layers: Vec<u32>,
+    sh: Option<wgpu::Buffer>,
+    valid: wgpu::Buffer,
+    next: u32,
+    ready: bool,
+    lookup_layout: wgpu::BindGroupLayout,
+    bake_layout: wgpu::BindGroupLayout,
+    maps_layout: wgpu::BindGroupLayout,
+    bake_pipeline: wgpu::ComputePipeline,
+    gather_layout: wgpu::BindGroupLayout,
+    gather_pipeline: wgpu::RenderPipeline,
+}
+
+impl BakedLight {
+    /// Probes over the box from `min` to `max`, `spacing` meters apart; [`None`] where the device
+    /// cannot trace.
+    pub fn new(device: &wgpu::Device, min: [f32; 3], max: [f32; 3], spacing: f32) -> Option<Self> {
+        if !can_trace(device) {
+            return None;
+        }
+        let spacing = spacing.max(0.1);
+        let dims: [u32; 3] = std::array::from_fn(|i| ((max[i] - min[i]) / spacing).ceil().max(0.0) as u32 + 1);
+        let total = dims[0] * dims[1] * dims[2];
+        let grid = GpuBakedGrid { min: [min[0], min[1], min[2], spacing], dims: [dims[0], dims[1], dims[2], total] };
+        let valid = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("CandeliteBakedValid"),
+            size: total as u64 * 4,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let fragment = wgpu::ShaderStages::FRAGMENT;
+        let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry { binding, visibility, ty, count: None };
+        let uniform = wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None };
+        let storage = |read_only| wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        };
+        let texture = |sample_type, view_dimension| wgpu::BindingType::Texture { sample_type, view_dimension, multisampled: false };
+        let lookup_layout = lookup_layout(device, compute);
+        let bake_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("CandeliteBake"),
+            entries: &[entry(0, compute, uniform), entry(1, compute, storage(false)), entry(2, compute, storage(false))],
+        });
+        let maps_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("CandeliteBakeSunMaps"),
+            entries: &[
+                entry(0, compute, texture(wgpu::TextureSampleType::Uint, wgpu::TextureViewDimension::D2Array)),
+                entry(1, compute, storage(true)),
+            ],
+        });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("CandeliteBake"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("enable wgpu_ray_query;\n{LOOKUP_WGSL}\n{CACHE_COMMON}\nconst BAKED_REACH: f32 = {BAKED_REACH:?};\n{BAKED_COMMON}\n{BAKED_BAKE}").into(),
+            ),
+        });
+        let bake_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("CandeliteBake"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("CandeliteBake"),
+                bind_group_layouts: &[Some(&lookup_layout), Some(&bake_layout), Some(&maps_layout)],
+                immediate_size: 0,
+            })),
+            module: &module,
+            entry_point: Some("bake_probes"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let unfiltered = wgpu::TextureSampleType::Float { filterable: false };
+        let gather_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("CandeliteBakedGather"),
+            entries: &[
+                entry(0, fragment, uniform),
+                entry(1, fragment, texture(wgpu::TextureSampleType::Depth, wgpu::TextureViewDimension::D2)),
+                entry(2, fragment, texture(unfiltered, wgpu::TextureViewDimension::D2)),
+                entry(3, fragment, texture(unfiltered, wgpu::TextureViewDimension::D2)),
+                entry(4, fragment, storage(true)),
+                entry(5, fragment, storage(true)),
+            ],
+        });
+        let gather_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("CandeliteBakedGather"),
+            source: wgpu::ShaderSource::Wgsl(
+                format!("const BAKED_NORMAL_OFFSET: f32 = {BAKED_NORMAL_OFFSET:?};\n{BAKED_COMMON}\n{BAKED_GATHER}").into(),
+            ),
+        });
+        let target = Some(wgpu::ColorTargetState { format: PROBES_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
+        let gather_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("CandeliteBakedGather"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("CandeliteBakedGather"),
+                bind_group_layouts: &[Some(&gather_layout)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState { module: &gather_module, entry_point: Some("vs_main"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &gather_module,
+                entry_point: Some("fs_main"),
+                targets: &[target.clone(), target],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        Some(Self {
+            grid,
+            bounce_dirs: Vec::new(),
+            bounce_layers: Vec::new(),
+            sh: None,
+            valid,
+            next: 0,
+            ready: false,
+            lookup_layout,
+            bake_layout,
+            maps_layout,
+            bake_pipeline,
+            gather_layout,
+            gather_pipeline,
+        })
+    }
+
+    /// How many probes it has.
+    pub fn probes(&self) -> u32 {
+        self.grid.dims[3]
+    }
+
+    /// How many bytes its light takes on the GPU.
+    pub fn bytes(&self) -> u64 {
+        self.sh.as_ref().map_or(0, |b| b.size()) + self.valid.size()
+    }
+
+    /// The sun's directions to keep its bounced light for, each towards it, and which of the
+    /// sun's baked maps (by layer) each is: at most [`BAKED_MOST_BOUNCES`]. Baked afresh, not
+    /// ready until it is.
+    pub fn set_bounces(&mut self, device: &wgpu::Device, layers: &[u32], directions: &[[f32; 3]]) {
+        let count = layers.len().min(directions.len()).min(BAKED_MOST_BOUNCES);
+        self.bounce_layers = layers[..count].to_vec();
+        self.bounce_dirs = directions[..count].to_vec();
+        let sets = 1 + count as u64;
+        self.sh = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("CandeliteBakedLight"),
+            size: sets * self.grid.dims[3] as u64 * 24,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        }));
+        self.next = 0;
+        self.ready = false;
+    }
+
+    /// The sun's maps it bounces light from, by layer.
+    pub fn bounce_layers(&self) -> &[u32] {
+        &self.bounce_layers
+    }
+
+    /// Bakes it all again - the scene, or the sun's maps, changed - used as it was meanwhile.
+    pub fn restart(&mut self) {
+        self.next = 0;
+    }
+
+    /// Whether some of it is still to be baked.
+    pub fn is_baking(&self) -> bool {
+        self.sh.is_some() && self.next < self.grid.dims[3]
+    }
+
+    /// Whether it has been baked whole, for the directions it has.
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    /// Bakes up to `probes` more probes, recorded into `encoder`, traced against `scene` (with
+    /// `cache`'s cards, and `light`'s buffers bound but not used), the sun's light told by its
+    /// baked maps `sun_maps` (texels and where each looks from). Returns how many it baked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bake(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        scene: &mut TraceScene,
+        pool: &GeometryPool,
+        cache: &mut SurfaceCache,
+        light: &mut SurfaceLight,
+        sun_maps: (&wgpu::TextureView, &wgpu::Buffer),
+        probes: u32,
+    ) -> u32 {
+        let total = self.grid.dims[3];
+        let Some(sh) = self.sh.as_ref() else {
+            return 0;
+        };
+        if self.next >= total {
+            return 0;
+        }
+        let Some(lookup) = lookup_group(device, &self.lookup_layout, scene, pool, cache, light) else {
+            return 0;
+        };
+        let count = probes.max(1).min(total - self.next);
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Bake {
+            grid: GpuBakedGrid,
+            first: u32,
+            count: u32,
+            sets: u32,
+            pad: u32,
+            layers: [[u32; 4]; 4],
+        }
+        let mut layers = [[0u32; 4]; 4];
+        for (i, &layer) in self.bounce_layers.iter().enumerate() {
+            layers[i / 4][i % 4] = layer;
+        }
+        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("CandeliteBake"),
+            contents: bytemuck::bytes_of(&Bake {
+                grid: self.grid,
+                first: self.next,
+                count,
+                sets: 1 + self.bounce_layers.len() as u32,
+                pad: 0,
+                layers,
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("CandeliteBake"),
+            layout: &self.bake_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: sh.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: self.valid.as_entire_binding() },
+            ],
+        });
+        let maps = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("CandeliteBakeSunMaps"),
+            layout: &self.maps_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(sun_maps.0) },
+                wgpu::BindGroupEntry { binding: 1, resource: sun_maps.1.as_entire_binding() },
+            ],
+        });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("CandeliteBake"), timestamp_writes: None });
+            pass.set_pipeline(&self.bake_pipeline);
+            pass.set_bind_group(0, &lookup, &[]);
+            pass.set_bind_group(1, &group, &[]);
+            pass.set_bind_group(2, &maps, &[]);
+            pass.dispatch_workgroups(count.min(65535), count.div_ceil(65535), 1);
+        }
+        self.next += count;
+        if self.next >= total {
+            self.ready = true;
+        }
+        count
+    }
+
+    /// Lights the frame from the probes into `frame.target`, and the same into `specular` (the
+    /// light reflected off rough surfaces, which is all a forest has): the sky as `sunlight` has
+    /// it, the sun bounced, blended from the two kept directions nearest it, all times
+    /// `strength`.
+    pub fn gather(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &ProbeFrame,
+        sunlight: &Sunlight,
+        strength: f32,
+        specular: &wgpu::Texture,
+    ) {
+        let Some(sh) = self.sh.as_ref() else {
+            return;
+        };
+        // The two kept directions nearest the sun's, and how much of the second.
+        let length = |a: [f32; 3]| (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(f32::EPSILON);
+        let t = sunlight.toward_sun;
+        let mut order: Vec<(usize, f32)> = self
+            .bounce_dirs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (i, ((d[0] * t[0] + d[1] * t[1] + d[2] * t[2]) / (length(*d) * length(t))).clamp(-1.0, 1.0).acos()))
+            .collect();
+        order.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let (a, b, weight) = match (order.first(), order.get(1)) {
+            (Some(&(a, x)), Some(&(b, y))) => (a, b, x / (x + y).max(f32::EPSILON)),
+            (Some(&(a, _)), None) => (a, a, 0.0),
+            _ => (0, 0, 0.0),
+        };
+        let (width, height) = (frame.target.width(), frame.target.height());
+        #[repr(C)]
+        #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Gather {
+            inverse_view_projection: [[f32; 4]; 4],
+            grid: GpuBakedGrid,
+            sky: [f32; 4],
+            sun: [f32; 4],
+            sets: [u32; 4],
+        }
+        // With no bounced sunlight kept, none: the sky's set read in its place, times nothing.
+        let (sun, sets) = if self.bounce_dirs.is_empty() { ([0.0; 3], [0, 0]) } else { (sunlight.sun, [1 + a as u32, 1 + b as u32]) };
+        let uniforms = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("CandeliteBakedGather"),
+            contents: bytemuck::bytes_of(&Gather {
+                inverse_view_projection: frame.inverse_view_projection,
+                grid: self.grid,
+                sky: [sunlight.sky[0], sunlight.sky[1], sunlight.sky[2], strength],
+                sun: [sun[0], sun[1], sun[2], weight],
+                sets: [sets[0], sets[1], width, height],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let depth = frame.depth.create_view(&wgpu::TextureViewDescriptor { aspect: wgpu::TextureAspect::DepthOnly, ..Default::default() });
+        let normal = frame.normal.create_view(&Default::default());
+        let material = frame.material.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("CandeliteBakedGather"),
+            layout: &self.gather_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&depth) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&normal) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&material) },
+                wgpu::BindGroupEntry { binding: 4, resource: sh.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: self.valid.as_entire_binding() },
+            ],
+        });
+        let diffuse_view = frame.target.create_view(&Default::default());
+        let specular_view = specular.create_view(&Default::default());
+        let attachment = |view| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("CandeliteBakedGather"),
+            color_attachments: &[attachment(&diffuse_view), attachment(&specular_view)],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.gather_pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
 const VIEW_SHADER: &str = r#"
 struct View {
     inverseViewProjection: mat4x4f,
@@ -5190,6 +5840,159 @@ mod test {
         let under = at(w / 8, h / 2);
         assert!((open - through * MOST_ALBEDO).abs() < 0.05, "open {open}");
         assert!(under >= open - 0.05 && under < open + 0.15, "under the slab {under}, open {open}");
+    }
+
+    #[test]
+    fn baked_light_lights_the_open_floor_with_the_sky_and_the_shaded_floor_less() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        if !adapter.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            eprintln!("no ray tracing: skipped");
+            return;
+        }
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY,
+            required_limits: adapter.limits(),
+            experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
+            ..Default::default()
+        }))
+        .expect("device");
+
+        let mut pool = GeometryPool::new(&device, 1 << 10);
+        let mut cache = SurfaceCache::new(&device, 256);
+        let mut scene = TraceScene::new();
+        let mut captures = Vec::new();
+        let shifted = |t: [f32; 3]| [1.0, 0.0, 0.0, t[0], 0.0, 1.0, 0.0, t[1], 0.0, 0.0, 1.0, t[2]];
+        // The floor, 4 m square; over its left half, 1 m up, a slab.
+        for (min, max, top_only, slot) in [
+            ([-2.0, 0.0, -2.0], [2.0, 0.0, 2.0], true, 0),
+            ([-2.5, 1.0, -2.5], [0.0, 1.2, 2.5], false, 1),
+        ] {
+            let (vertices, indices) = boxed(min, max, top_only);
+            let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+            let dag = yoctite::build(&yoctite::Mesh::new(&positions, &indices), Default::default());
+            let mesh = pool.add_mesh(&device, &queue, &dag, &vertices);
+            let first = pool.mesh(mesh).unwrap().first_cluster;
+            let full: Vec<u32> = (0..dag.clusters.len() as u32).filter(|&i| dag.clusters[i as usize].level == 0).map(|i| first + i).collect();
+            captures.extend(cache.add_mesh(mesh, &Bounds::of(positions.iter().copied()), &full, slot).expect("room"));
+            scene.add_mesh(&device, &queue, mesh, &positions, &indices, None);
+            pool.add_instance(&device, &queue, mesh, shifted([0.0; 3]), slot);
+        }
+        let white = swatch(&device, &queue, [255; 4]);
+        let flat = swatch(&device, &queue, [128, 128, 255, 255]);
+        let material = |slot, colour: [f32; 4]| ResolvedMaterial {
+            slot,
+            params: MaterialParams { diffuse_color: colour, ..Default::default() },
+            views: [white.0.clone(), flat.0.clone(), white.0.clone(), white.0.clone(), white.0.clone(), white.0.clone()],
+            samplers: [white.1.clone(), flat.1.clone(), white.1.clone(), white.1.clone(), white.1.clone(), white.1.clone()],
+        };
+        let materials = [material(0, [0.5, 0.5, 0.5, 1.0]), material(1, [0.2, 0.2, 0.2, 1.0])];
+        let mut drawer = GBufferDrawer::new(&device);
+        let mut light = SurfaceLight::new(&device).expect("can trace");
+        let mut encoder = device.create_command_encoder(&Default::default());
+        cache.record(&device, &mut encoder, &mut drawer, &pool, &captures, &materials).expect("captured");
+        assert!(scene.update(&device, &mut encoder, &pool));
+        queue.submit([encoder.finish()]);
+
+        // A sun map that blocks nothing, for the bake to bind: no sunlight is kept.
+        let maps = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 1, height: 2, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            Default::default(),
+            bytemuck::cast_slice(&[u32::MAX; 2]),
+        );
+        let maps_view = maps.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
+        let map_params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: None,
+            contents: bytemuck::cast_slice(&[[0.0f32, 10.0, 0.0, 20.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [10.0, 10.0, 2.0, 2.0]]),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let mut baked = BakedLight::new(&device, [-3.0, -0.5, -3.0], [3.0, 3.0, 3.0], 0.5).expect("can trace");
+        baked.set_bounces(&device, &[], &[]);
+        assert!(!baked.is_ready());
+        while baked.is_baking() {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            baked.bake(&device, &mut encoder, &mut scene, &pool, &mut cache, &mut light, (&maps_view, &map_params), 256);
+            queue.submit([encoder.finish()]);
+        }
+        assert!(baked.is_ready());
+
+        // The screen: the floor seen from straight above, 4 m across, at depth 0.5 - as if a
+        // G-Buffer had drawn it. Clip x is world x / 2, clip y is -z / 2, clip z is -y.
+        const SIZE: u32 = 64;
+        let texture = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let depth = texture(wgpu::TextureFormat::Depth32Float, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let normal = texture(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let target = texture(PROBES_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let specular = texture(PROBES_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC);
+        let material_texture = texture(wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST);
+        let fill = |texture: &wgpu::Texture, texel: &[u8]| {
+            let data: Vec<u8> = texel.iter().copied().cycle().take(texel.len() * (SIZE * SIZE) as usize).collect();
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE * texel.len() as u32), rows_per_image: None },
+                wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
+            );
+        };
+        {
+            let view = depth.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.5), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            queue.submit([encoder.finish()]);
+        }
+        fill(&normal, &[128, 255, 128, 255]);
+        fill(&material_texture, &[0, 255, 255, 255]);
+        let inverse = [[2.0, 0.0, 0.0, 0.0], [0.0, 0.0, -2.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let forward = [[0.5, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, -0.5, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let frame = ProbeFrame { depth: &depth, normal: &normal, material: &material_texture, view_projection: forward, inverse_view_projection: inverse, target: &target };
+        // Only the sky, of radiance 1: a floor open to all of it gathers 1.
+        let sunlight = Sunlight { toward_sun: [0.0, 1.0, 0.0], sun: [0.0; 3], sky: [1.0; 3] };
+        let mut encoder = device.create_command_encoder(&Default::default());
+        baked.gather(&device, &mut encoder, &frame, &sunlight, 1.0, &specular);
+        queue.submit([encoder.finish()]);
+        let seen = texels(&device, &queue, &target, wgpu::TextureAspect::All, 8);
+        let red = |x: u32, y: u32| half::f16::from_bits((seen[(y * SIZE + x) as usize] & 0xFFFF) as u16).to_f32();
+        // x = 1.75 m, out in the open but for the slab's edge 1.75 m off: most of the sky.
+        let open = red(60, SIZE / 2);
+        // x = -1.5 m, under the slab: only the sky round its edges.
+        let shaded = red(8, SIZE / 2);
+        assert!(open > 0.7 && open < 1.05, "open {open}");
+        assert!(shaded < 0.6 * open, "shaded {shaded}, open {open}");
     }
 
     #[test]
