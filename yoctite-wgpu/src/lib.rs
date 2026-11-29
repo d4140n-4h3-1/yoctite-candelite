@@ -383,17 +383,52 @@ pub struct GeometryPool {
     placed: Vec<Option<GpuInstance>>,
     /// Each instance slot's morph block while it is in use and bends.
     blocks: Vec<Option<Block>>,
-    /// Instance slots whose weights changed since the last [`GeometryPool::flush`].
-    changed: Vec<u32>,
+    /// Where the morph blocks are kept: see [`Arena`].
+    arenas: Vec<Arena>,
 }
 
-/// An instance's morph block (see [`GpuInstance::morph`]): where it is, in vertex slots, how
-/// many, and its words as last set.
-#[derive(Debug, Clone, PartialEq)]
+/// An instance's morph block (see [`GpuInstance::morph`]): which arena it is in, and which of
+/// the arena's blocks it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Block {
+    arena: usize,
+    index: u32,
+}
+
+/// How many morph blocks an [`Arena`] holds.
+const ARENA_BLOCKS: u32 = 1024;
+
+/// A run of the vertex buffer holding [`ARENA_BLOCKS`] morph blocks of one size, and its words as
+/// last set: the blocks whose weights changed since the last [`GeometryPool::flush`] are written
+/// with what lies between them, in one write. A forest swaying wrote thousands of blocks a frame,
+/// each where it had been put among the meshes, a write each, at a twelfth of the main thread.
+#[derive(Debug, Clone, PartialEq)]
+struct Arena {
+    /// Each block's size, in vertex slots, and where the arena starts.
+    unit: u32,
     at: u32,
-    slots: u32,
     words: Vec<u32>,
+    /// Blocks not in use, and the first and last changed since the last flush.
+    free: Vec<u32>,
+    dirty: Option<(u32, u32)>,
+}
+
+impl Arena {
+    /// Where block `index` starts, in vertex slots.
+    fn slot_of(&self, index: u32) -> u32 {
+        self.at + index * self.unit
+    }
+
+    /// Block `index`'s words.
+    fn words_of(&mut self, index: u32) -> &mut [u32] {
+        let size = (self.unit * VERTEX_FLOATS) as usize;
+        let start = index as usize * size;
+        &mut self.words[start..start + size]
+    }
+
+    fn touch(&mut self, index: u32) {
+        self.dirty = Some(self.dirty.map_or((index, index), |(lo, hi)| (lo.min(index), hi.max(index))));
+    }
 }
 
 impl GeometryPool {
@@ -411,7 +446,7 @@ impl GeometryPool {
             places: Vec::new(),
             placed: Vec::new(),
             blocks: Vec::new(),
-            changed: Vec::new(),
+            arenas: Vec::new(),
         }
     }
 
@@ -597,21 +632,37 @@ impl GeometryPool {
         // them, and its weights, all at nothing to begin with.
         let place = self.places.get(mesh.0 as usize).copied().flatten();
         let block = place.and_then(|p| p.morphs.map(|m| (p.record.first_vertex, m))).map(|(first, (start, _, targets))| {
-            let slots = slots_for(MORPH_HEADER + targets);
-            let at = self.vertices.allocate(device, queue, slots);
-            let mut words = vec![0u32; (slots * VERTEX_FLOATS) as usize];
+            let unit = slots_for(MORPH_HEADER + targets);
+            let arena = match self.arenas.iter().position(|a| a.unit == unit && !a.free.is_empty()) {
+                Some(arena) => arena,
+                None => {
+                    let at = self.vertices.allocate(device, queue, unit * ARENA_BLOCKS);
+                    self.arenas.push(Arena {
+                        unit,
+                        at,
+                        words: vec![0; (unit * ARENA_BLOCKS * VERTEX_FLOATS) as usize],
+                        free: (0..ARENA_BLOCKS).rev().collect(),
+                        dirty: None,
+                    });
+                    self.arenas.len() - 1
+                }
+            };
+            let a = &mut self.arenas[arena];
+            let index = a.free.pop().expect("an arena with room");
+            let words = a.words_of(index);
+            words.fill(0);
             words[0] = first;
             words[1] = start * VERTEX_FLOATS;
             words[2] = targets;
-            self.vertices.write_bytes(queue, at as u64 * VERTEX_BYTES, bytemuck::cast_slice(&words));
-            Block { at, slots, words }
+            a.touch(index);
+            Block { arena, index }
         });
         let record = GpuInstance {
             transform,
             mesh: mesh.0,
             flags: INSTANCE_ALIVE,
             material,
-            morph: block.as_ref().map_or(NO_MORPH, |b| b.at * VERTEX_FLOATS),
+            morph: block.map_or(NO_MORPH, |b| self.arenas[b.arena].slot_of(b.index) * VERTEX_FLOATS),
         };
         self.instances.write(queue, slot, &[record]);
         if self.placed.len() <= slot as usize {
@@ -628,52 +679,32 @@ impl GeometryPool {
     /// left as it is. They reach the GPU at the next [`Self::flush`]: a forest sets thousands a
     /// frame, and a write each would cost more than the drawing.
     pub fn set_weights(&mut self, id: InstanceId, weights: &[f32]) {
-        let Some(Some(block)) = self.blocks.get_mut(id.0 as usize) else {
+        let Some(Some(block)) = self.blocks.get(id.0 as usize).copied() else {
             return;
         };
-        let targets = block.words[2] as usize;
+        let arena = &mut self.arenas[block.arena];
+        let words = arena.words_of(block.index);
+        let targets = words[2] as usize;
         let weights = &weights[..weights.len().min(targets)];
-        let room = &mut block.words[MORPH_HEADER as usize..MORPH_HEADER as usize + weights.len()];
-        let words: &[u32] = bytemuck::cast_slice(weights);
-        if room != words {
-            room.copy_from_slice(words);
-            self.changed.push(id.0);
+        let room = &mut words[MORPH_HEADER as usize..MORPH_HEADER as usize + weights.len()];
+        let new: &[u32] = bytemuck::cast_slice(weights);
+        if room != new {
+            room.copy_from_slice(new);
+            arena.touch(block.index);
         }
     }
 
-    /// Writes the weights set since last time to the GPU: the blocks that changed, those next
-    /// to each other in the buffer written together.
+    /// Writes the weights set since last time to the GPU: in each arena of blocks, the run from
+    /// the first block changed to the last, in one write.
     pub fn flush(&mut self, queue: &wgpu::Queue) {
-        if self.changed.is_empty() {
-            return;
-        }
-        let mut changed = std::mem::take(&mut self.changed);
-        changed.sort_unstable_by_key(|&slot| self.blocks[slot as usize].as_ref().map_or(0, |b| b.at));
-        changed.dedup();
-        let mut run: Vec<u32> = Vec::new();
-        let mut run_start = 0;
-        let mut run_end = 0;
-        for slot in changed.drain(..) {
-            let Some(block) = self.blocks.get(slot as usize).and_then(Option::as_ref) else {
+        for arena in &mut self.arenas {
+            let Some((lo, hi)) = arena.dirty.take() else {
                 continue;
             };
-            if run.is_empty() || block.at != run_end {
-                if !run.is_empty() {
-                    self.vertices.write_bytes(queue, run_start as u64 * VERTEX_BYTES, bytemuck::cast_slice(&run));
-                    run.clear();
-                }
-                run_start = block.at;
-            } else if block.at < run_end {
-                // The same block twice: already in the run.
-                continue;
-            }
-            run.extend_from_slice(&block.words);
-            run_end = block.at + block.slots;
+            let size = (arena.unit * VERTEX_FLOATS) as usize;
+            let words = &arena.words[lo as usize * size..(hi as usize + 1) * size];
+            self.vertices.write_bytes(queue, arena.slot_of(lo) as u64 * VERTEX_BYTES, bytemuck::cast_slice(words));
         }
-        if !run.is_empty() {
-            self.vertices.write_bytes(queue, run_start as u64 * VERTEX_BYTES, bytemuck::cast_slice(&run));
-        }
-        self.changed = changed;
     }
 
     /// Moves an instance.
@@ -691,7 +722,7 @@ impl GeometryPool {
                 self.instances.write(queue, id.0, &[GpuInstance::default()]);
                 self.instances.free(id.0, 1);
                 if let Some(block) = self.blocks.get_mut(id.0 as usize).and_then(Option::take) {
-                    self.vertices.free(block.at, block.slots);
+                    self.arenas[block.arena].free.push(block.index);
                 }
             }
         }
