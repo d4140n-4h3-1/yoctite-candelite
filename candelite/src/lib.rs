@@ -4400,6 +4400,59 @@ mod test {
     }
 
     #[test]
+    fn a_sparse_cutout_is_captured_where_the_g_buffer_would_leave_it_out() {
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        // A sheet whose texture is 8% solid - as a crown thinned by autumn comes out at the small
+        // mip levels a capture samples - is captured; one 2% solid is not.
+        for (alpha, kept) in [(20u8, true), (5u8, false)] {
+            let mut pool = GeometryPool::new(&device, 1 << 10);
+            let mut cache = SurfaceCache::new(&device, 128);
+            let (vertices, indices) = boxed([0.0; 3], [2.0, 0.0, 2.0], true);
+            let positions: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+            let dag = yoctite::build(&yoctite::Mesh::new(&positions, &indices), Default::default());
+            let mesh = pool.add_mesh(&device, &queue, &dag, &vertices);
+            let first = pool.mesh(mesh).unwrap().first_cluster;
+            let full: Vec<u32> = (0..dag.clusters.len() as u32).filter(|&i| dag.clusters[i as usize].level == 0).map(|i| first + i).collect();
+            let captures = cache.add_mesh(mesh, &Bounds::of(positions.iter().copied()), &full, 0).expect("room");
+            let sparse = swatch(&device, &queue, [255, 255, 255, alpha]);
+            let white = swatch(&device, &queue, [255; 4]);
+            let flat = swatch(&device, &queue, [128, 128, 255, 255]);
+            let materials = [ResolvedMaterial {
+                slot: 0,
+                params: MaterialParams { diffuse_color: [1.0; 4], ..Default::default() },
+                views: [sparse.0.clone(), flat.0.clone(), white.0.clone(), white.0.clone(), white.0.clone(), white.0.clone()],
+                samplers: [sparse.1.clone(), flat.1.clone(), white.1.clone(), white.1.clone(), white.1.clone(), white.1.clone()],
+            }];
+            let mut drawer = GBufferDrawer::new(&device);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            cache.record(&device, &mut encoder, &mut drawer, &pool, &captures, &materials).expect("captured");
+            queue.submit([encoder.finish()]);
+
+            let (layers, depth) = cache.atlas();
+            let diffuse = texels(&device, &queue, &layers[0], wgpu::TextureAspect::All, 4);
+            let depth = texels(&device, &queue, depth, wgpu::TextureAspect::DepthOnly, 4);
+            let size = cache.size() as usize;
+            let first = cache.mesh_cards()[mesh.0 as usize] as usize;
+            let top = (first..first + CARDS)
+                .map(|c| cache.cards()[c])
+                .find(|card| cross([card.u[0], card.u[1], card.u[2]], [card.v[0], card.v[1], card.v[2]]) == [0.0, 1.0, 0.0])
+                .expect("a card looking down on it");
+            let [x, y, w, h] = top.tile;
+            let at = (y + h / 2) as usize * size + (x + w / 2) as usize;
+            if kept {
+                assert_eq!(diffuse[at].to_le_bytes(), [255, 255, 255, 255], "{alpha}: its colour, solid");
+                assert!(f32::from_bits(depth[at]) < 1.0, "{alpha}: its depth");
+            } else {
+                assert_eq!(diffuse[at], 0, "{alpha}: nothing");
+                assert_eq!(f32::from_bits(depth[at]), 1.0, "{alpha}: nothing, the far side");
+            }
+        }
+    }
+
+    #[test]
     fn a_ray_finds_what_it_hit_on_the_cards() {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok() else {

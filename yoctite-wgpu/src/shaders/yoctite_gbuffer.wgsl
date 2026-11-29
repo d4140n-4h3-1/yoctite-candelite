@@ -176,6 +176,9 @@ struct GBufferOutput {
     @location(4) outDecalMask: u32,
 };
 
+// How solid a texel has to be to be drawn.
+override ALPHA_CUT: f32 = 0.5;
+
 fn channel(value: vec4f, which: u32) -> f32 {
     return value[min(which, 3u)];
 }
@@ -185,8 +188,8 @@ fn fs_main(input: VertexOutput) -> GBufferOutput {
     let tc = input.texCoord * material.texCoordScale;
     var output: GBufferOutput;
     output.outColor = material.diffuseColor * textureSample(diffuseTexture, diffuseSampler, tc);
-    // Alpha test.
-    if (output.outColor.a < 0.5) {
+    // Alpha test: at half, or lower for Candelite's cards (CAPTURE_ALPHA_CUT).
+    if (output.outColor.a < ALPHA_CUT) {
         discard;
     }
     output.outColor.a = 1.0;

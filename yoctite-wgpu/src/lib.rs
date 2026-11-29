@@ -1865,6 +1865,14 @@ struct TargetFormats {
     depth: wgpu::TextureFormat,
 }
 
+/// The share of a card texel a cutout has to cover for Candelite's capture to keep it, where the
+/// G-Buffer keeps a pixel at half. A card texel is ten or more centimetres across, so a capture
+/// samples a cutout's smallest mip levels, whose alpha is how much of it is solid: at half, a
+/// crown thinned by autumn - its fallen leaves cut out of its texture - came out of the capture
+/// with nothing at all, while the rays, traced against the full mask, kept hitting its leaves
+/// (most of the crowns hit no card had seen). Any leaf in a texel counts.
+pub const CAPTURE_ALPHA_CUT: f64 = 0.05;
+
 /// Draws the clusters a [`Culler`] chose into the renderer's G-Buffer, a draw for each material,
 /// as the engine draws its own deferred meshes: see `shaders/yoctite_gbuffer.wgsl`.
 pub struct GBufferDrawer {
@@ -1872,6 +1880,8 @@ pub struct GBufferDrawer {
     material_layout: wgpu::BindGroupLayout,
     module: wgpu::ShaderModule,
     pipeline: Option<(TargetFormats, wgpu::RenderPipeline)>,
+    /// The same for Candelite's captures, with its own alpha cut (see [`CAPTURE_ALPHA_CUT`]).
+    capture_pipeline: Option<(TargetFormats, wgpu::RenderPipeline)>,
     /// The pipeline clearing a capture's rectangle (see [`Self::record_capture`]).
     capture_clear: Option<(TargetFormats, wgpu::RenderPipeline)>,
     /// The software rasterizer, where the device can run it.
@@ -1966,6 +1976,7 @@ impl GBufferDrawer {
             material_layout,
             module,
             pipeline: None,
+            capture_pipeline: None,
             capture_clear: None,
             software: SoftwareRaster::new(device),
             software_pixels: SOFTWARE_PIXELS,
@@ -2001,7 +2012,7 @@ impl GBufferDrawer {
             colour: colour.iter().map(|t| t.format()).collect(),
             depth: depth.format(),
         };
-        let pipeline = self.pipeline(device, &formats).clone();
+        let pipeline = self.pipeline(device, &formats, true).clone();
         let clear = self.capture_clear(device, &formats).clone();
 
         // Each capture's mesh as an instance of its own, where its mesh's space is the world's,
@@ -2231,8 +2242,11 @@ impl GBufferDrawer {
         self.software.is_some()
     }
 
-    fn pipeline(&mut self, device: &wgpu::Device, formats: &TargetFormats) -> &wgpu::RenderPipeline {
-        if self.pipeline.as_ref().is_none_or(|(had, _)| had != formats) {
+    /// The pipeline drawing into a G-Buffer of `formats`: for Candelite's cards if `capture`.
+    fn pipeline(&mut self, device: &wgpu::Device, formats: &TargetFormats, capture: bool) -> &wgpu::RenderPipeline {
+        let cached = if capture { &self.capture_pipeline } else { &self.pipeline };
+        if cached.as_ref().is_none_or(|(had, _)| had != formats) {
+            let constants = [("ALPHA_CUT", if capture { CAPTURE_ALPHA_CUT } else { 0.5 })];
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("YoctiteGBuffer"),
                 bind_group_layouts: &[Some(&self.frame_layout), Some(&self.material_layout)],
@@ -2262,7 +2276,7 @@ impl GBufferDrawer {
                     module: &self.module,
                     entry_point: Some("fs_main"),
                     targets: &targets,
-                    compilation_options: Default::default(),
+                    compilation_options: wgpu::PipelineCompilationOptions { constants: &constants, ..Default::default() },
                 }),
                 // As the engine's G-Buffer pass: faces seen from behind culled, counter-clockwise
                 // in front.
@@ -2282,9 +2296,11 @@ impl GBufferDrawer {
                 multiview_mask: None,
                 cache: None,
             });
-            self.pipeline = Some((formats.clone(), pipeline));
+            let cached = if capture { &mut self.capture_pipeline } else { &mut self.pipeline };
+            *cached = Some((formats.clone(), pipeline));
         }
-        &self.pipeline.as_ref().expect("made above").1
+        let cached = if capture { &self.capture_pipeline } else { &self.pipeline };
+        &cached.as_ref().expect("made above").1
     }
 
     /// Culls `pool`'s instances as `parameters` see them with `culler`, and draws what it chose
@@ -2367,7 +2383,7 @@ impl GBufferDrawer {
             colour: colour.iter().map(|t| t.format()).collect(),
             depth: depth.format(),
         };
-        let pipeline = self.pipeline(device, &formats).clone();
+        let pipeline = self.pipeline(device, &formats, false).clone();
         // The smallest clusters drawn by the software rasterizer, where there is one and its
         // arrays of textures hold every material slot.
         let software = self.software.is_some()
